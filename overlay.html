@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Twitch Chat TTS Overlay</title>
+<style>
+  /* Transparent background so it's invisible in OBS, just audio plays.
+     Remove "background: transparent" below if you want to see it while testing. */
+  body {
+    margin: 0;
+    background: transparent;
+    font-family: sans-serif;
+    color: #000000;
+  }
+  #log {
+    padding: 8px;
+    font-size: 14px;
+  }
+  #log div {
+    margin-bottom: 4px;
+    opacity: 0.8;
+  }
+  #status {
+    position: fixed;
+    top: 4px;
+    right: 8px;
+    font-size: 11px;
+    color: #6f6;
+  }
+</style>
+</head>
+<body>
+  <div id="status">connecting...</div>
+  <div id="log"></div>
+
+  <script>
+    // ---- SETTINGS ----
+    const WS_URL = `ws://${location.host}`;
+    const VOICE_RATE = 1.0;    // speech speed, 0.5 - 2.0
+    const VOICE_PITCH = 1.0;   // speech pitch, 0 - 2.0
+    const MAX_MESSAGE_LENGTH = 200; // truncate very long messages
+    // -------------------
+
+    const logEl = document.getElementById("log");
+    const statusEl = document.getElementById("status");
+
+    // Simple FIFO queue so messages are read one at a time, not overlapping.
+    const queue = [];
+    let speaking = false;
+
+    // Cache available voices; Chrome loads them asynchronously.
+    let voices = [];
+    function loadVoices() {
+      voices = speechSynthesis.getVoices();
+    }
+    loadVoices();
+    speechSynthesis.onvoiceschanged = loadVoices;
+
+    // Detect Japanese, Mandarin (CJK), or default/English text.
+    // Hiragana/Katakana only appear in Japanese, so check those first.
+    // Kanji and Chinese Hanzi share the same Unicode block, so plain CJK
+    // ideographs (with no kana) are treated as Mandarin.
+    function detectLang(text) {
+      if (/[぀-ゟ゠-ヿ]/.test(text)) return "ja-JP";
+      if (/[一-鿿]/.test(text)) return "zh-CN";
+      return "en-US";
+    }
+
+    function pickVoice(lang) {
+      // Prefer an exact match, then fall back to any voice starting with
+      // the same language prefix (e.g. "zh" matches "zh-CN", "zh-TW", "zh-HK").
+      const prefix = lang.split("-")[0];
+      return (
+        voices.find((v) => v.lang === lang) ||
+        voices.find((v) => v.lang.startsWith(prefix)) ||
+        null
+      );
+    }
+
+    function enqueue(text) {
+      queue.push(text);
+      processQueue();
+    }
+
+    function processQueue() {
+      if (speaking || queue.length === 0) return;
+      speaking = true;
+      const text = queue.shift();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = VOICE_RATE;
+      utterance.pitch = VOICE_PITCH;
+
+      const lang = detectLang(text);
+      utterance.lang = lang;
+      const voice = pickVoice(lang);
+      if (voice) utterance.voice = voice;
+
+      utterance.onend = () => {
+        speaking = false;
+        processQueue();
+      };
+      utterance.onerror = () => {
+        speaking = false;
+        processQueue();
+      };
+      speechSynthesis.speak(utterance);
+    }
+
+    function connect() {
+      const ws = new WebSocket(WS_URL);
+
+      ws.onopen = () => {
+        statusEl.textContent = "connected";
+      };
+
+      ws.onclose = () => {
+        statusEl.textContent = "disconnected - retrying...";
+        setTimeout(connect, 2000);
+      };
+
+      ws.onerror = () => ws.close();
+
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        let message = data.message || "";
+        if (message.length > MAX_MESSAGE_LENGTH) {
+          message = message.slice(0, MAX_MESSAGE_LENGTH) + "...";
+        }
+
+        // Show it on screen too (useful while testing / can be hidden via CSS)
+        const line = document.createElement("div");
+        line.textContent = `${data.username}: ${message}`;
+        logEl.appendChild(line);
+        while (logEl.children.length > 20) logEl.removeChild(logEl.firstChild);
+
+        enqueue(message);
+      };
+    }
+
+    connect();
+  </script>
+</body>
+</html>
